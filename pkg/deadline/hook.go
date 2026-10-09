@@ -11,7 +11,10 @@ import (
 
 // OCIState is the subset of OCI runtime state passed to hooks on stdin.
 type OCIState struct {
-	PID int `json:"pid"`
+	ID          string            `json:"id"`
+	PID         int               `json:"pid"`
+	Bundle      string            `json:"bundle"`
+	Annotations map[string]string `json:"annotations"`
 }
 
 // RunCDIHook is the entry point for the CDI/OCI hook mode. It reads OCI state
@@ -31,6 +34,7 @@ func RunCDIHook(args []string) error {
 		core      int
 		runtimeNs uint64
 		periodNs  uint64
+		vcpu      int = -1
 		parseErr  error
 	)
 
@@ -42,6 +46,8 @@ func RunCDIHook(args []string) error {
 			runtimeNs, parseErr = strconv.ParseUint(arg[len("--runtime-ns="):], 10, 64)
 		case strings.HasPrefix(arg, "--period-ns="):
 			periodNs, parseErr = strconv.ParseUint(arg[len("--period-ns="):], 10, 64)
+		case strings.HasPrefix(arg, "--vcpu="):
+			vcpu, parseErr = strconv.Atoi(arg[len("--vcpu="):])
 		}
 		if parseErr != nil {
 			return fmt.Errorf("invalid argument %q: %w", arg, parseErr)
@@ -55,6 +61,10 @@ func RunCDIHook(args []string) error {
 	state, err := readOCIState(os.Stdin)
 	if err != nil {
 		return fmt.Errorf("reading OCI state: %w", err)
+	}
+
+	if strings.HasPrefix(state.Annotations["io.kubernetes.cri.runtime-handler"], "kata") && vcpu >= 0 {
+		return applyKata(state, vcpu, core, runtimeNs, periodNs)
 	}
 
 	if state.PID == 0 {

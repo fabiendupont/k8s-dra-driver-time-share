@@ -81,6 +81,7 @@ func WriteCDISpecs(cdiDir, hookBinaryPath string, partitions []*timeslot.CorePar
 								"--core=" + strconv.Itoa(slot.Core),
 								"--runtime-ns=" + strconv.FormatInt(slot.Runtime.Nanoseconds(), 10),
 								"--period-ns=" + strconv.FormatInt(slot.Period.Nanoseconds(), 10),
+								"--vcpu=1",
 							},
 						},
 					},
