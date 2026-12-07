@@ -35,6 +35,8 @@ spec:
             - --cores={{ .Values.driver.cores }}
             - --period-ms={{ .Values.driver.periodMs }}
             - --slot-count={{ .Values.driver.slotCount }}
+            - --slice-mode={{ .Values.driver.sliceMode }}
+            - --max-devices-per-slice={{ .Values.driver.maxDevicesPerSlice }}
             - --health-port={{ .Values.driver.healthPort }}
           env:
             - name: NODE_NAME

@@ -16,7 +16,7 @@ Core 0, period = 1ms, 4 slots:
 
 1. **Partition** — On startup, the driver divides each configured CPU core into equal time slots. Each slot gets `runtime = period / slotCount` with staggered offsets.
 
-2. **Advertise** — Slots are published as DRA devices in a ResourceSlice. Each device exposes attributes like `core`, `runtimeNs`, `periodNs`, `numaNode`, and `utilizationMillis`.
+2. **Advertise** — Slots are published as DRA devices in ResourceSlices. Each device exposes attributes like `core`, `runtimeNs`, `periodNs`, `numaNode`, and `utilizationMillis`. If a node has more slots than fit in one slice, devices are sharded across multiple ResourceSlices of the same pool (see [ResourceSlice sharding](#resourceslice-sharding)).
 
 3. **Allocate** — The Kubernetes scheduler picks a slot for each ResourceClaim. When the pod starts, kubelet calls `NodePrepareResources` and the driver records the allocation, returning CDI device IDs.
 
@@ -119,6 +119,8 @@ Edit the DaemonSet args to match your hardware:
 | `--cores` | (required) | Comma-separated CPU core indices to partition (e.g., `4,5,6,7`) |
 | `--period-ms` | `1` | Scheduling period in milliseconds |
 | `--slot-count` | `4` | Number of time slots per core |
+| `--slice-mode` | `packed` | ResourceSlice grouping: `packed` fills slices up to `--max-devices-per-slice` devices; `per-core` publishes one slice per CPU core (one per time-share block) |
+| `--max-devices-per-slice` | `128` | Maximum devices (time slots) per ResourceSlice; above this, devices are sharded across multiple slices in the same pool. Clamped to the API server hard limit of 128 |
 | `--socket` | `/var/lib/kubelet/plugins/time-share.fabiendupont.io/plugin.sock` | DRA plugin socket path |
 | `--cdi-dir` | `/var/run/cdi` | Directory for CDI spec files |
 | `--cpu-features` | (empty) | Comma-separated allowlist of CPU flags to publish (empty = default set, `none` = disabled) |
@@ -218,6 +220,73 @@ pid <pid>'s current scheduling policy: SCHED_DEADLINE
 
 Use **dra-driver-cpu** when workloads must not share cores at all. Use **dra-driver-time-share** when you need deterministic scheduling budgets and want to pack multiple latency-sensitive workloads onto the same hardware. The two drivers can coexist on the same node, managing disjoint sets of cores.
 
+## ResourceSlice Sharding
+
+The Kubernetes API server rejects any ResourceSlice containing more than **128 devices** (`ResourceSliceMaxDevices`). This is a hard validation limit in `resource.k8s.io` — it cannot be raised by the driver or the cluster administrator.
+
+Since a node's device count is `cores × slot-count`, large nodes exceed it quickly (e.g. 64 cores × 4 slots = 256 devices). The driver therefore treats all of a node's devices as one **ResourcePool** and shards them across multiple ResourceSlices, in one of two deployment-configurable modes (`--slice-mode`):
+
+| Mode | Grouping | Slice names | Use when |
+|------|----------|-------------|----------|
+| `packed` (default) | Sequential chunks of up to `--max-devices-per-slice` devices | `<node>-<driver>`, `<node>-<driver>-1`, … | You want few slice objects per node |
+| `per-core` | One slice per CPU core — each core's time-share block gets its own slice | `<node>-<driver>-core<N>` | You want more, smaller slices with stable per-core names (e.g. for observability or per-core diffing) |
+
+Slice names are stable infrastructure identifiers — neither workload authors nor admins need to know or type them:
+
+- **Workload authors** never touch slices. ResourceClaims select devices by attributes (CEL selectors) and reference a DeviceClass; the scheduler resolves slots to nodes. To land a workload on a specific node, use standard pod `nodeSelector`/affinity — the DRA scheduler respects it.
+- **Admins** discover slices by label or field selector, without knowing node names:
+
+```bash
+# All slices of the driver, across all nodes
+kubectl get resourceslices --field-selector spec.driver=time-share.fabiendupont.io
+
+# Same thing, via labels (also shows which node each slice belongs to)
+kubectl get resourceslices -l time-share.fabiendupont.io/node -L time-share.fabiendupont.io/node,time-share.fabiendupont.io/core
+
+# All slices on one node
+kubectl get resourceslices -l time-share.fabiendupont.io/node=node1
+
+# The slice holding core 4 (per-core mode; also works with --field-selector spec.nodeName=<node>)
+kubectl get resourceslices -l time-share.fabiendupont.io/core=4
+```
+
+Every slice carries `time-share.fabiendupont.io/node` (the node name), and in `per-core` mode also `time-share.fabiendupont.io/core` (the core index). Label values are truncated to the Kubernetes 63-character limit if a node name is unusually long.
+
+Both modes share the same guarantees:
+
+- All of a node's slices belong to the same pool: same `driver`, `pool.name` (the node name), and `pool.generation`. This keeps the whole node a single allocation domain, which matters because the DRA scheduler satisfies each device request from one pool — a claim for 8 slots can span cores.
+- `pool.resourceSliceCount` records how many slices the pool spans (there is no API limit on this), so the scheduler knows when it has seen the whole pool.
+- Device names (`core<N>-slot<M>`) are unique across the pool, so sharding is transparent to ResourceClaims and CEL selectors.
+- No slice ever exceeds `--max-devices-per-slice` (hard-capped at 128). In `per-core` mode a core with more slots than the cap is split across further slices.
+- The pool's `generation` is only bumped when the published device set actually changes, so an unchanged driver restart leaves the pool stable.
+
+`--max-devices-per-slice` tunes the shard size in `packed` mode (and the split threshold in `per-core` mode). Setting it to `1` in `packed` mode yields one slice per individual slot, if maximum granularity is ever needed:
+
+```yaml
+args:
+  - --cores=0,1,...,63
+  - --slot-count=4
+  - --slice-mode=per-core
+```
+
+With the Helm chart:
+
+```bash
+helm install dra-time-share deploy/helm/dra-time-share/ \
+  -n dra-time-share --create-namespace \
+  --set driver.cores="4,5,6,7" \
+  --set driver.sliceMode=per-core
+```
+
+When the slice layout changes (e.g. after editing `--cores`, `--slice-mode`, or `--max-devices-per-slice`), the driver deletes slices from the previous layout so no stale devices remain advertised. Upgrading from an earlier release is seamless: slice names are unchanged, so existing slices are updated in place (adding labels and pool generation bookkeeping) rather than recreated.
+
+Verify a sharded pool with:
+
+```bash
+kubectl get resourceslices -o json | \
+  jq '[.items[] | select(.spec.driver == "time-share.fabiendupont.io")] | {slices: length, devices: ([.[].spec.devices[]] | length), resourceSliceCount: .[0].spec.pool.resourceSliceCount}'
+```
+
 ## Architecture
 
 ```
@@ -248,9 +317,10 @@ Use **dra-driver-cpu** when workloads must not share cores at all. Use **dra-dri
 │  │   State      │   │  Publisher   │   │  (/var/run/  │                 │
 │  │              │   │              │   │   cdi/)      │                 │
 │  │ slot→claim   │   │ ResourceSlice│   │              │                 │
-│  │  mapping     │   │  with all    │   │  poststart   │                 │
-│  │              │   │  devices     │   │  hooks per   │                 │
-│  │              │   │  + numaNode  │   │  slot        │                 │
+│  │  mapping     │   │  (sharded    │   │  poststart   │                 │
+│  │              │   │  pool with   │   │  hooks per   │                 │
+│  │              │   │  all devices │   │  slot        │                 │
+│  │              │   │  + numaNode) │   │              │                 │
 │  └──────────────┘   └──────────────┘   └──────────────┘                 │
 └─────────────────────────────────────────────────────────────────────────┘
 ```

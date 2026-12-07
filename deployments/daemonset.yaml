@@ -23,6 +23,8 @@ spec:
             - --cores=0,1,2,3
             - --period-ms=1
             - --slot-count=4
+            - --slice-mode=packed
+            - --max-devices-per-slice=128
           env:
             - name: NODE_NAME
               valueFrom:

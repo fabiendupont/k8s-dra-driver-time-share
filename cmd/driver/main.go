@@ -37,15 +37,17 @@ func main() {
 	}
 
 	var (
-		socketPath  string
-		registryDir string
-		nodeName    string
-		cores       string
-		periodMs    int
-		slotCount   int
-		healthPort  int
-		cdiDir      string
-		cpuFeatures string
+		socketPath         string
+		registryDir        string
+		nodeName           string
+		cores              string
+		periodMs           int
+		slotCount          int
+		healthPort         int
+		cdiDir             string
+		cpuFeatures        string
+		sliceMode          string
+		maxDevicesPerSlice int
 	)
 
 	flag.StringVar(&socketPath, "socket", "/var/lib/kubelet/plugins/time-share.fabiendupont.io/plugin.sock", "DRA plugin gRPC socket path")
@@ -57,6 +59,8 @@ func main() {
 	flag.IntVar(&healthPort, "health-port", 8080, "Port for health check endpoints (/healthz, /readyz)")
 	flag.StringVar(&cdiDir, "cdi-dir", "/var/run/cdi", "Directory for CDI spec files")
 	flag.StringVar(&cpuFeatures, "cpu-features", "", "Comma-separated allowlist of CPU flags to publish (empty = default set, 'none' = disabled)")
+	flag.StringVar(&sliceMode, "slice-mode", string(driver.SliceModePacked), "ResourceSlice grouping: 'packed' packs up to --max-devices-per-slice devices per slice; 'per-core' publishes one slice per CPU core")
+	flag.IntVar(&maxDevicesPerSlice, "max-devices-per-slice", driver.DefaultMaxDevicesPerSlice, "Maximum devices (time slots) per ResourceSlice; nodes with more devices are sharded across multiple slices in the same pool (hard API limit: 128)")
 
 	klog.InitFlags(nil)
 	flag.Parse()
@@ -66,6 +70,11 @@ func main() {
 	}
 	if nodeName == "" {
 		klog.Fatal("--node-name or NODE_NAME required")
+	}
+
+	mode, err := driver.ParseSliceMode(sliceMode)
+	if err != nil {
+		klog.Fatalf("Invalid --slice-mode: %v", err)
 	}
 
 	coreList, err := parseCores(cores)
@@ -119,7 +128,7 @@ func main() {
 		klog.Fatalf("Failed to create Kubernetes client: %v", err)
 	}
 
-	publisher := driver.NewSlicePublisher(kubeClient, driverName, nodeName)
+	publisher := driver.NewSlicePublisher(kubeClient, driverName, nodeName, mode, maxDevicesPerSlice)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
@@ -164,11 +173,11 @@ func main() {
 		klog.Fatalf("gRPC server error: %v", err)
 	}
 
-	// Clean up the ResourceSlice so stale devices are not advertised.
+	// Clean up the ResourceSlices so stale devices are not advertised.
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cleanupCancel()
-	if err := publisher.DeleteSlice(cleanupCtx); err != nil {
-		klog.ErrorS(err, "Failed to delete ResourceSlice during shutdown")
+	if err := publisher.DeleteSlices(cleanupCtx); err != nil {
+		klog.ErrorS(err, "Failed to delete ResourceSlices during shutdown")
 	}
 }
 

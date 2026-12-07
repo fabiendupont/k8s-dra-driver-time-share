@@ -13,6 +13,8 @@ driver:
   cores: "0,1,2,3"
   periodMs: 1
   slotCount: 4
+  sliceMode: "packed"
+  maxDevicesPerSlice: 128
   healthPort: 8080
 
   serviceAccount:

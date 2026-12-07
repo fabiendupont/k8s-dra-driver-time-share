@@ -1,0 +1,5 @@
+# Build artifacts
+bin/
+
+# Local agent/session artifacts
+.claude/
