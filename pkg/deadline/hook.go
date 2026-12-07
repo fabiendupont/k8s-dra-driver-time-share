@@ -34,7 +34,7 @@ func RunCDIHook(args []string) error {
 		core      int
 		runtimeNs uint64
 		periodNs  uint64
-		vcpu      int = -1
+		vcpu      = -1
 		parseErr  error
 	)
 
